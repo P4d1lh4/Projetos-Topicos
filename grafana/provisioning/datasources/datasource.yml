@@ -1,0 +1,15 @@
+# ============================================================================
+# datasource.yml - Provisionamento automatico da fonte de dados do Grafana
+# ----------------------------------------------------------------------------
+# Configura o Prometheus como datasource padrao, acessado via rede Docker
+# interna em http://prometheus:9090.
+# ============================================================================
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: true

@@ -1,0 +1,19 @@
+# Build artifacts
+app/target/
+
+# Java IDE
+.idea/
+*.iml
+
+# Logs
+*.log
+
+# Persisted runtime data
+# ATENCAO: a pasta data/postgres deve permanecer VAZIA no repositorio/entrega.
+# O Postgres so roda o initdb num diretorio vazio; qualquer arquivo ali (inclusive
+# um .gitkeep de 0 byte) faz o initdb falhar com "directory exists but is not empty".
+# Por isso NAO mantemos um .gitkeep para o postgres - o Docker recria o diretorio
+# do bind mount automaticamente no primeiro 'docker compose up'.
+data/postgres/*
+data/grafana/*
+!data/grafana/.gitkeep

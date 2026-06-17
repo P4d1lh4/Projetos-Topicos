@@ -1,0 +1,232 @@
+# =============================================================================
+# docker-compose.yml - Orquestracao completa da stack de infraestrutura
+# =============================================================================
+# Esta stack sobe SEIS servicos numa unica rede bridge (infra-network):
+#   - nginx      : reverse proxy / load balancer (UNICA porta publica da app)
+#   - app1/app2  : duas instancias identicas da aplicacao Spring Boot
+#   - postgres   : banco de dados relacional (interno, sem porta publica)
+#   - prometheus : coleta de metricas (scrape do /actuator/prometheus)
+#   - grafana    : visualizacao de dashboards das metricas
+#
+# Sintaxe moderna do Compose: NAO usamos a chave obsoleta "version:".
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# Rede compartilhada: todos os seis servicos se comunicam por aqui usando o
+# nome do servico como hostname DNS (ex.: app1, postgres, prometheus...).
+# Driver "bridge" = rede isolada padrao do Docker para conteineres locais.
+# -----------------------------------------------------------------------------
+networks:
+  infra-network:
+    driver: bridge
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # NGINX - Reverse proxy e load balancer (round-robin)
+  # ---------------------------------------------------------------------------
+  # E o UNICO servico da aplicacao com porta publica exposta ("8080:80").
+  # Distribui as requisicoes entre app1 e app2 em round-robin (config no
+  # upstream "backend" do nginx.conf). Assim escondemos as instancias internas
+  # atras de um unico ponto de entrada.
+  # Depende de app1 E app2 estarem SAUDAVEIS (service_healthy) antes de subir,
+  # garantindo que o proxy so atenda quando ha backend pronto.
+  # ---------------------------------------------------------------------------
+  nginx:
+    image: nginx:1.27-alpine
+    ports:
+      # Mapeia a porta 8080 do host -> porta 80 do conteiner nginx.
+      # Acesse a aplicacao em http://localhost:8080
+      - "8080:80"
+    volumes:
+      # Monta a config do nginx em modo somente-leitura (:ro).
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      # So inicia depois que AMBAS as instancias da app passarem no healthcheck.
+      app1:
+        condition: service_healthy
+      app2:
+        condition: service_healthy
+    healthcheck:
+      # Verifica a propria saude do nginx batendo no endpoint /nginx-health.
+      # IMPORTANTE: usamos 127.0.0.1 (e nao "localhost"). O /etc/hosts gerado pelo
+      # Docker mapeia "localhost" para 127.0.0.1 E ::1; o BusyBox wget do nginx:alpine
+      # tenta ::1 primeiro e, como o nginx so escuta IPv4 ("listen 80;"), a conexao
+      # e recusada e o container apareceria como (unhealthy) mesmo funcionando. Forcar
+      # 127.0.0.1 evita esse falso negativo no 'docker compose ps'.
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/nginx-health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+    networks:
+      - infra-network
+
+  # ---------------------------------------------------------------------------
+  # APP1 - Primeira instancia da aplicacao Spring Boot (Task Manager)
+  # ---------------------------------------------------------------------------
+  # Esta instancia CARREGA o build (context ./app) e gera/tagueia a imagem
+  # task-manager-app:latest. A app2 reutiliza essa MESMA imagem sem rebuild.
+  # NAO expoe portas publicas: o acesso externo passa SEMPRE pelo nginx.
+  # Internamente escuta na porta 8080 (visivel apenas dentro da rede).
+  # ---------------------------------------------------------------------------
+  app1:
+    build:
+      # Contexto de build = pasta ./app (onde esta o Dockerfile + pom.xml).
+      context: ./app
+    image: task-manager-app:latest
+    environment:
+      # Nome da instancia exposto em GET /instance e nas metricas.
+      INSTANCE_NAME: app1
+      # Conexao com o Postgres usando o hostname de servico "postgres".
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/taskdb
+      SPRING_DATASOURCE_USERNAME: taskuser
+      SPRING_DATASOURCE_PASSWORD: taskpass
+    depends_on:
+      # Espera o banco estar realmente pronto (pg_isready) antes de subir.
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      # Usa o Actuator do Spring Boot para reportar saude da aplicacao.
+      test: ["CMD-SHELL", "curl -f http://localhost:8080/actuator/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      # start_period generoso: a JVM + Spring Boot levam alguns segundos pra subir.
+      start_period: 120s
+    restart: unless-stopped
+    networks:
+      - infra-network
+
+  # ---------------------------------------------------------------------------
+  # APP2 - Segunda instancia da aplicacao (identica a app1)
+  # ---------------------------------------------------------------------------
+  # REUTILIZA a imagem task-manager-app:latest construida pela app1.
+  # NAO possui bloco "build" (uma unica imagem, duas instancias identicas).
+  # Tambem sem portas publicas: o nginx faz o balanceamento entre app1 e app2.
+  # ---------------------------------------------------------------------------
+  app2:
+    image: task-manager-app:latest
+    environment:
+      # Mesma app, identificador diferente (app2) para distinguir nas metricas.
+      INSTANCE_NAME: app2
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/taskdb
+      SPRING_DATASOURCE_USERNAME: taskuser
+      SPRING_DATASOURCE_PASSWORD: taskpass
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      # Healthcheck identico ao da app1.
+      test: ["CMD-SHELL", "curl -f http://localhost:8080/actuator/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 120s
+    restart: unless-stopped
+    networks:
+      - infra-network
+
+  # ---------------------------------------------------------------------------
+  # POSTGRES - Banco de dados relacional (PostgreSQL 16)
+  # ---------------------------------------------------------------------------
+  # NAO expoe portas publicas: apenas app1 e app2 acessam pela rede interna.
+  # Isso reduz a superficie de ataque (o banco nunca fica visivel no host).
+  # Os dados sao persistidos via bind mount em ./data/postgres.
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      # Credenciais e banco criados automaticamente no primeiro start.
+      POSTGRES_DB: taskdb
+      POSTGRES_USER: taskuser
+      POSTGRES_PASSWORD: taskpass
+    volumes:
+      # Persistencia dos dados do Postgres no host (bind mount).
+      - ./data/postgres:/var/lib/postgresql/data
+      #
+      # --- ATENCAO: SELinux em Red Hat / Podman -------------------------------
+      # Em ambientes com SELinux ativo (RHEL, Fedora, CentOS) e/ou Podman, o
+      # kernel rotula (labels) os arquivos do host. Sem o relabel adequado, o
+      # conteiner recebe "Permission denied" ao tentar gravar no volume, mesmo
+      # com permissoes Unix corretas, porque a politica SELinux bloqueia o acesso.
+      # A solucao e adicionar o sufixo ":Z" ao bind mount, que faz o Docker/Podman
+      # RE-ROTULAR (relabel) o diretorio do host com o contexto SELinux privado
+      # do conteiner, liberando a escrita. Exemplo (use APENAS em SELinux/Podman):
+      #
+      # - ./data/postgres:/var/lib/postgresql/data:Z   # (Podman/SELinux: :Z relabels for container access)
+      #
+      # Diferenca: ":Z" rotula como privado/exclusivo do conteiner; ":z"
+      # (minusculo) rotula como compartilhavel entre varios conteineres.
+      # AQUI usamos a linha ativa SEM o ":Z" porque estamos em Docker Desktop no
+      # Windows, onde NAO ha SELinux e o sufixo seria ignorado/causaria confusao.
+      # ------------------------------------------------------------------------
+    healthcheck:
+      # pg_isready confirma que o servidor aceita conexoes antes das apps subirem.
+      test: ["CMD-SHELL", "pg_isready -U taskuser -d taskdb"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - infra-network
+
+  # ---------------------------------------------------------------------------
+  # PROMETHEUS - Coleta de metricas (time-series)
+  # ---------------------------------------------------------------------------
+  # Faz scrape do endpoint /actuator/prometheus de app1 e app2 a cada 15s.
+  # Porta 9090 publicada APENAS no loopback (127.0.0.1) do host: a UI fica
+  # acessivel em http://localhost:9090 para o operador, mas NAO e exposta na
+  # interface de rede publica do host. Assim o UNICO servico verdadeiramente
+  # publico (0.0.0.0) continua sendo o nginx, atendendo ao requisito
+  # "apenas o Nginx deve ter a porta publica".
+  # Depende de app1 e app2 (sem condition: nao ha healthcheck obrigatorio aqui,
+  # o Prometheus tolera alvos temporariamente indisponiveis e tenta de novo).
+  # ---------------------------------------------------------------------------
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    ports:
+      # UI/API do Prometheus em http://localhost:9090 (somente loopback do host).
+      - "127.0.0.1:9090:9090"
+    volumes:
+      # Config de scrape em modo somente-leitura.
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    depends_on:
+      # Sobe depois das apps (alvos de scrape), mas sem exigir saude.
+      - app1
+      - app2
+    restart: unless-stopped
+    networks:
+      - infra-network
+
+  # ---------------------------------------------------------------------------
+  # GRAFANA - Visualizacao de dashboards
+  # ---------------------------------------------------------------------------
+  # Le metricas do Prometheus (datasource provisionado) e exibe paineis.
+  # Porta 3000 publicada APENAS no loopback (127.0.0.1): UI em
+  # http://localhost:3000 para o operador, sem exposicao na rede publica do host
+  # (mesmo racional do Prometheus -> so o nginx e publico).
+  # Datasource e dashboards sao provisionados automaticamente via volumes.
+  # ---------------------------------------------------------------------------
+  grafana:
+    image: grafana/grafana:11.2.0
+    ports:
+      # UI do Grafana em http://localhost:3000 (somente loopback do host).
+      - "127.0.0.1:3000:3000"
+    environment:
+      # Credenciais iniciais do admin. Senha NAO-padrao (evita admin/admin).
+      # Em producao real, externalize via .env / Docker secrets.
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: InfraDemo2026
+    volumes:
+      # Persistencia dos dados do Grafana (dashboards salvos, usuarios, etc.).
+      - ./data/grafana:/var/lib/grafana
+      # Provisionamento automatico de datasources e dashboards (somente-leitura).
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+    depends_on:
+      # Precisa do Prometheus de pe para a datasource funcionar.
+      - prometheus
+    restart: unless-stopped
+    networks:
+      - infra-network

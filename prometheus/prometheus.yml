@@ -1,0 +1,35 @@
+# ============================================================================
+# prometheus.yml - Configuracao de coleta de metricas
+# ----------------------------------------------------------------------------
+# O Prometheus coleta (scrape) as metricas expostas pelas instancias da
+# aplicacao via Spring Boot Actuator (/actuator/prometheus) e tambem as suas
+# proprias metricas internas.
+# ============================================================================
+
+global:
+  # Intervalo padrao entre coletas de metricas.
+  scrape_interval: 15s
+  # Intervalo padrao de avaliacao de regras (alertas/recording rules).
+  evaluation_interval: 15s
+
+scrape_configs:
+  # --------------------------------------------------------------------------
+  # Job que coleta as metricas das duas instancias da aplicacao Spring Boot.
+  # O caminho /actuator/prometheus e exposto pelo Actuator/Micrometer.
+  # --------------------------------------------------------------------------
+  - job_name: "spring-actuator"
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets:
+          - "app1:8080"
+          - "app2:8080"
+        labels:
+          app: "task-manager"
+
+  # --------------------------------------------------------------------------
+  # Job que coleta as proprias metricas internas do Prometheus.
+  # --------------------------------------------------------------------------
+  - job_name: "prometheus"
+    static_configs:
+      - targets:
+          - "localhost:9090"
