@@ -154,6 +154,26 @@ Acessos:
 
 ---
 
+## Testes automatizados
+
+Os testes cobrem o contrato HTTP de `/api/tasks` e `/instance` na camada web,
+com **JUnit 5**, **MockMvc** e **Mockito**. O repositorio e simulado, entao nao
+precisam do PostgreSQL nem da stack no ar.
+
+Com Maven instalado:
+
+```bash
+cd app && mvn test
+```
+
+Sem Java instalado, usando a mesma imagem do `Dockerfile`:
+
+```bash
+docker run --rm -v "$(pwd)/app":/app -w /app maven:3.9-eclipse-temurin-17 mvn -B test
+```
+
+---
+
 ## Como testar o balanceamento
 
 Cada chamada a `/instance` e roteada pelo Nginx em round robin, entao a resposta
